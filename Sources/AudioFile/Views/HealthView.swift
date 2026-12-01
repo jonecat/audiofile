@@ -425,7 +425,7 @@ public struct HealthView: View {
         case .fakeLossless:
             return "Inspect high-frequency FFT spectrum of all unaudited lossless files"
         case .missingLyrics:
-            return "Search LRCLIB and cache synced lyrics for all missing tracks"
+            return "Search LRCLIB and save synced lyrics for all missing tracks"
         default:
             return "Search for fixes in \(category.rawValue)"
         }
@@ -557,7 +557,7 @@ private struct HealthIssueRowView: View {
                     .buttonStyle(.glass)
                     .controlSize(.small)
                     .disabled(issue.isSearchingFix || health.isRunning(.missingLyrics))
-                    .help("Fetch and cache synced lyrics from LRCLIB")
+                    .help("Fetch and save synced lyrics from LRCLIB")
                 }
 
                 if issue.category == .dynamicRange {

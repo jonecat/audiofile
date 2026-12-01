@@ -72,7 +72,7 @@ public struct SettingsView: View {
         .alert("Lyrics Cache Cleared", isPresented: $vm.showingCacheClearedAlert) {
             Button("OK", role: .cancel) { }
         } message: {
-            Text("All cached .lrc lyrics and negative cache markers have been removed.")
+            Text("All cached .lrc lyrics and instrumental markers in the app cache have been removed. Sidecar .lrc files in your music folders were not touched.")
         }
         .alert("Clear All Library Data & Rescan?", isPresented: $vm.showingResetLibraryConfirmation) {
             Button("Clear All Data & Rescan", role: .destructive) {
@@ -733,6 +733,21 @@ public struct SettingsView: View {
                     }
                 ))
                 .font(.system(size: 13))
+
+                Toggle("Save Fetched .lrc Files in Audio Source Folder", isOn: Binding(
+                    get: { vm.config.saveLyricsToSourceFolder },
+                    set: {
+                        vm.config.saveLyricsToSourceFolder = $0
+                        vm.config.save()
+                        let enabled = $0
+                        Task { await LRCLIBClient.shared.setSaveToSourceFolder(enabled) }
+                    }
+                ))
+                .font(.system(size: 13))
+
+                Text("Stores fetched lyrics as a matching .lrc file alongside each audio file. CUE sheets, audio CDs, read-only folders, and instrumental markers automatically fall back to the app cache.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
 
             VStack(alignment: .leading, spacing: 10) {
@@ -749,9 +764,9 @@ public struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.glass)
-                    .help("Delete all locally cached .lrc lyrics files")
+                    .help("Delete cached .lrc files in app cache (does not affect .lrc files in music folders)")
 
-                    Text("Stored locally in ~/Library/Caches/AudioFile/lyrics/")
+                    Text("Fallback cache in ~/Library/Caches/AudioFile/lyrics/ (clearing never deletes .lrc files in music folders)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

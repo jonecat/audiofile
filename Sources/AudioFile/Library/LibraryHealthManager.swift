@@ -608,21 +608,26 @@ public final class LibraryHealthManager: ObservableObject {
         // 5. Missing Synced Lyrics (batch-read cache directory contents once)
         let lyricsCacheDir = LRCLIBClient.cacheDirectory
         let cachedLyricsFiles = Set((try? FileManager.default.contentsOfDirectory(atPath: lyricsCacheDir.path)) ?? [])
+        let saveLyricsToSource = AppConfig.load().saveLyricsToSourceFolder
         for track in tracks {
             if Task.isCancelled { return [] }
             let issueId = "lyrics_\(track.id)"
             guard !ignoredIssueIds.contains(issueId) else { continue }
             if !Self.hasCachedOrLocalLyrics(for: track, cachedFilenames: cachedLyricsFiles) {
                 let prev = existingById[issueId]
+                let willSaveSidecar = saveLyricsToSource && LRCLIBClient.sidecarURL(for: track) != nil
+                let proposedSummary = willSaveSidecar
+                    ? "Fetch synced .lrc lyrics from LRCLIB (saved in audio source folder)"
+                    : "Fetch & cache synced .lrc lyrics from LRCLIB (saved in app cache)"
                 detected.append(HealthIssue(
                     id: issueId,
                     category: .missingLyrics,
                     trackIds: [track.id],
                     primaryTrack: track,
                     duplicateTrack: nil,
-                    issueDescription: "No synced .lrc lyrics cached",
+                    issueDescription: "No synced .lrc lyrics found",
                     currentSummary: "\(track.displayArtist) - \(track.displayTitle)",
-                    proposedSummary: "Fetch & cache synced .lrc lyrics from LRCLIB (saved in app cache)",
+                    proposedSummary: proposedSummary,
                     isSearchingFix: prev?.isSearchingFix ?? false,
                     fixFound: false,
                     statusNote: prev?.statusNote
@@ -1654,8 +1659,8 @@ public final class LibraryHealthManager: ObservableObject {
     // MARK: - Helpers
 
     private nonisolated static func hasCachedOrLocalLyrics(for track: Track, cachedFilenames: Set<String>) -> Bool {
-        let localLRC = track.path.deletingPathExtension().appendingPathExtension("lrc")
-        if FileManager.default.fileExists(atPath: localLRC.path) {
+        if let localLRC = LRCLIBClient.sidecarURL(for: track),
+           FileManager.default.fileExists(atPath: localLRC.path) {
             return true
         }
         let safeArtist = track.artist.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -")).inverted).joined()

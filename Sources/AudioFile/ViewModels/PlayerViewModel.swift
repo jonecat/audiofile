@@ -259,6 +259,8 @@ public final class PlayerViewModel: ObservableObject {
 
     public init() {
         self.config = AppConfig.load()
+        let saveLyricsToSource = config.saveLyricsToSourceFolder
+        Task { await LRCLIBClient.shared.setSaveToSourceFolder(saveLyricsToSource) }
         self.repeatMode = config.repeatMode
         self.shuffle = false
         self.config.shuffle = false

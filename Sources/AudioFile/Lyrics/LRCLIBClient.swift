@@ -16,6 +16,27 @@ public actor LRCLIBClient {
     private static let markerInstrumental = "[audiofile:instrumental]"
     private static let markerNotFound = "[audiofile:not_found]"
 
+    private var saveToSourceFolder: Bool
+
+    public init() {
+        self.saveToSourceFolder = AppConfig.load().saveLyricsToSourceFolder
+    }
+
+    /// Updates whether fetched lyrics should be saved as sidecar `.lrc` files next to audio files.
+    public func setSaveToSourceFolder(_ enabled: Bool) {
+        self.saveToSourceFolder = enabled
+    }
+
+    /// Returns the sidecar `.lrc` URL next to the track's audio file, or `nil` for CUE sheets, optical discs, and non-file URLs.
+    public nonisolated static func sidecarURL(for track: Track) -> URL? {
+        guard !track.isCueTrack,
+              !track.isOpticalDiscTrack,
+              track.path.isFileURL else {
+            return nil
+        }
+        return track.path.deletingPathExtension().appendingPathExtension("lrc")
+    }
+
     public static var cacheDirectory: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         let dir = caches.appendingPathComponent("AudioFile/lyrics", isDirectory: true)
@@ -23,9 +44,12 @@ public actor LRCLIBClient {
         return dir
     }
 
-    public func fetchLyrics(for track: Track) async -> LyricsFetchResult {
-        // 1. Check local .lrc file next to audio track
-        if let localResult = checkLocalFile(for: track.path) {
+    public func fetchLyrics(for track: Track, saveToSourceFolder: Bool? = nil) async -> LyricsFetchResult {
+        let shouldSaveToSource = saveToSourceFolder ?? self.saveToSourceFolder
+
+        // 1. Check local .lrc file next to audio track (skipping CUE sheets and optical discs)
+        if Self.sidecarURL(for: track) != nil,
+           let localResult = checkLocalFile(for: track.path) {
             return localResult
         }
 
@@ -44,15 +68,20 @@ public actor LRCLIBClient {
         )
 
         // Only persist positive results (.found / .instrumental) so transient misses or newly added LRCLIB entries aren't permanently blocked
-        writeCache(result, to: cachePath)
+        persist(result, for: track, cachePath: cachePath, saveToSourceFolder: shouldSaveToSource)
         return result
     }
 
     public func checkLocalFile(for path: URL) -> LyricsFetchResult? {
         let lrcURL = path.deletingPathExtension().appendingPathExtension("lrc")
         guard FileManager.default.fileExists(atPath: lrcURL.path),
-              let content = try? String(contentsOf: lrcURL, encoding: .utf8),
-              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              let content = try? String(contentsOf: lrcURL, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != Self.markerInstrumental,
+              trimmed != Self.markerNotFound else {
             return nil
         }
         return .found(content)
@@ -82,17 +111,30 @@ public actor LRCLIBClient {
         return nil
     }
 
-    private func writeCache(_ result: LyricsFetchResult, to url: URL) {
-        let text: String
+    private func persist(
+        _ result: LyricsFetchResult,
+        for track: Track,
+        cachePath: URL,
+        saveToSourceFolder: Bool
+    ) {
         switch result {
-        case .found(let content):
-            text = content
-        case .instrumental:
-            text = Self.markerInstrumental
         case .notFound:
             return
+        case .instrumental:
+            try? Self.markerInstrumental.write(to: cachePath, atomically: true, encoding: .utf8)
+        case .found(let content):
+            if saveToSourceFolder,
+               let sidecar = Self.sidecarURL(for: track),
+               FileManager.default.fileExists(atPath: track.path.path) {
+                do {
+                    try content.write(to: sidecar, atomically: true, encoding: .utf8)
+                    return
+                } catch {
+                    // Fall back to app cache if the source folder is read-only or unwritable
+                }
+            }
+            try? content.write(to: cachePath, atomically: true, encoding: .utf8)
         }
-        try? text.write(to: url, atomically: true, encoding: .utf8)
     }
 
     private func fetchRemote(

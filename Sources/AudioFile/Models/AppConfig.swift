@@ -141,6 +141,7 @@ public struct AppConfig: Codable, Sendable {
     public var showTrackInfo: Bool
     public var lyricsScale: Double
     public var autoFetchLyrics: Bool
+    public var saveLyricsToSourceFolder: Bool
     public var artistsColumnWidth: Double
     public var albumsColumnWidth: Double
 
@@ -177,6 +178,7 @@ public struct AppConfig: Codable, Sendable {
         showTrackInfo: Bool = true,
         lyricsScale: Double = 1.0,
         autoFetchLyrics: Bool = true,
+        saveLyricsToSourceFolder: Bool = true,
         artistsColumnWidth: Double = 220.0,
         albumsColumnWidth: Double = 250.0,
         selectedOutputDeviceUID: String? = nil,
@@ -203,6 +205,7 @@ public struct AppConfig: Codable, Sendable {
         self.showTrackInfo = showTrackInfo
         self.lyricsScale = lyricsScale
         self.autoFetchLyrics = autoFetchLyrics
+        self.saveLyricsToSourceFolder = saveLyricsToSourceFolder
         self.artistsColumnWidth = artistsColumnWidth
         self.albumsColumnWidth = albumsColumnWidth
         self.selectedOutputDeviceUID = selectedOutputDeviceUID
@@ -232,6 +235,7 @@ public struct AppConfig: Codable, Sendable {
         self.showTrackInfo = try container.decodeIfPresent(Bool.self, forKey: .showTrackInfo) ?? true
         self.lyricsScale = try container.decodeIfPresent(Double.self, forKey: .lyricsScale) ?? 1.0
         self.autoFetchLyrics = try container.decodeIfPresent(Bool.self, forKey: .autoFetchLyrics) ?? true
+        self.saveLyricsToSourceFolder = try container.decodeIfPresent(Bool.self, forKey: .saveLyricsToSourceFolder) ?? true
         self.artistsColumnWidth = try container.decodeIfPresent(Double.self, forKey: .artistsColumnWidth) ?? 220.0
         self.albumsColumnWidth = try container.decodeIfPresent(Double.self, forKey: .albumsColumnWidth) ?? 250.0
         self.selectedOutputDeviceUID = try container.decodeIfPresent(String.self, forKey: .selectedOutputDeviceUID)
