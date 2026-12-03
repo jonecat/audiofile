@@ -484,79 +484,116 @@ public final class AudioEngine: ObservableObject {
         currentTime = 0
         playbackSampleTimeBase = 0
 
-        do {
-            let file: AVAudioFile
-            if preloadedTrack?.id == track.id, let cached = preloadedFile {
-                file = cached
-            } else {
-                file = try OpenSourceDecoders.openAudioFile(for: track.path)
-            }
+        if preloadedTrack?.id == track.id, let cached = preloadedFile {
             preloadedTrack = nil
             preloadedFile = nil
-
-            self.audioFile = file
-            self.totalFrames = file.length
-            self.fileSampleRate = file.fileFormat.sampleRate
-
-            let startSecs = max(0, track.startTimeOffset ?? 0)
-            let startFrame = min(file.length, AVAudioFramePosition(startSecs * fileSampleRate))
-            let endFrame: AVAudioFramePosition
-            if let endSecs = track.endTimeOffset, endSecs > startSecs {
-                endFrame = min(file.length, AVAudioFramePosition(endSecs * fileSampleRate))
-            } else {
-                endFrame = file.length
+            do {
+                try startPlayback(track: track, file: cached, at: position)
+            } catch {
+                print("Failed to play preloaded audio file \(track.path):", error)
             }
-            self.trackStartFrame = startFrame
-            self.trackEndFrame = endFrame
-            self.seekFrameOffset = startFrame
-            self.duration = fileSampleRate > 0
-                ? Double(max(0, endFrame - startFrame)) / fileSampleRate
-                : max(0, track.duration)
-
-            // Auto switch hardware DAC sample rate to match source file if enabled,
-            // and ensure graph node format matches file.processingFormat
-            let previousHwRate = hardwareSampleRate
-            var newHwRate = previousHwRate
-            if currentConfig.autoSampleRateSwitching,
-               fileSampleRate > 0,
-               let dev = activeOutputDevice ?? CoreAudioDeviceManager.resolveDevice(uid: currentConfig.selectedOutputDeviceUID) {
-                activeOutputDevice = dev
-                newHwRate = CoreAudioDeviceManager.switchSampleRateIfSupported(fileSampleRate, on: dev.deviceID)
-                hardwareSampleRate = newHwRate
-            } else if let dev = activeOutputDevice {
-                hardwareSampleRate = CoreAudioDeviceManager.nominalSampleRate(for: dev.deviceID) ?? dev.nominalSampleRate
-                newHwRate = hardwareSampleRate
-            }
-
-            let needsGraphRebuild = (file.processingFormat != currentGraphFormat) || (abs(newHwRate - previousHwRate) >= 1.0)
-            if needsGraphRebuild {
-                rebuildGraphForHardwareFormatChange(format: file.processingFormat)
-            }
-
-            var playingTrack = track
-            var trackChanged = false
-            if playingTrack.sampleRate == nil && fileSampleRate > 0 {
-                playingTrack.sampleRate = fileSampleRate
-                trackChanged = true
-            }
-            if playingTrack.bitrate == nil, let size = playingTrack.fileSize, self.duration > 0 {
-                playingTrack.bitrate = Int((Double(size * 8) / self.duration) / 1000.0)
-                trackChanged = true
-            }
-            self.currentTrack = trackChanged ? playingTrack : track
-            self.activeReplayGainDb = computeReplayGainDb(for: self.currentTrack)
-            updateVolume()
-
-            VisualizerEngine.shared.setSampleRate(fileSampleRate)
-
-            if !engine.isRunning {
-                try engine.start()
-            }
-
-            seek(to: position, startPlaying: true)
-        } catch {
-            print("Failed to read audio file \(track.path):", error)
+            return
         }
+
+        preloadedTrack = nil
+        preloadedFile = nil
+
+        if let fastFile = OpenSourceDecoders.openAudioFileFastIfReady(for: track.path) {
+            do {
+                try startPlayback(track: track, file: fastFile, at: position)
+            } catch {
+                print("Failed to play audio file \(track.path):", error)
+            }
+            return
+        }
+
+        // Slow fallback path (e.g. first play of non-subset 24/96 FLAC, .ape, or .dsf requiring FFmpeg decode)
+        self.currentTrack = track
+        self.duration = max(0, track.duration)
+        self.activeReplayGainDb = computeReplayGainDb(for: track)
+        updateVolume()
+        updateNowPlayingInfo()
+
+        let gen = playbackGeneration
+        let trackPath = track.path
+        Task.detached(priority: .userInitiated) {
+            do {
+                let decodedFile = try OpenSourceDecoders.openAudioFile(for: trackPath)
+                await MainActor.run { [weak self] in
+                    guard let self = self, self.playbackGeneration == gen else { return }
+                    do {
+                        try self.startPlayback(track: track, file: decodedFile, at: position)
+                    } catch {
+                        print("Failed to start decoded audio file \(trackPath):", error)
+                    }
+                }
+            } catch {
+                print("Failed to decode audio file \(trackPath):", error)
+            }
+        }
+    }
+
+    private func startPlayback(track: Track, file: AVAudioFile, at position: TimeInterval) throws {
+        self.audioFile = file
+        self.totalFrames = file.length
+        self.fileSampleRate = file.fileFormat.sampleRate
+
+        let startSecs = max(0, track.startTimeOffset ?? 0)
+        let startFrame = min(file.length, AVAudioFramePosition(startSecs * fileSampleRate))
+        let endFrame: AVAudioFramePosition
+        if let endSecs = track.endTimeOffset, endSecs > startSecs {
+            endFrame = min(file.length, AVAudioFramePosition(endSecs * fileSampleRate))
+        } else {
+            endFrame = file.length
+        }
+        self.trackStartFrame = startFrame
+        self.trackEndFrame = endFrame
+        self.seekFrameOffset = startFrame
+        self.duration = fileSampleRate > 0
+            ? Double(max(0, endFrame - startFrame)) / fileSampleRate
+            : max(0, track.duration)
+
+        // Auto switch hardware DAC sample rate to match source file if enabled,
+        // and ensure graph node format matches file.processingFormat
+        let previousHwRate = hardwareSampleRate
+        var newHwRate = previousHwRate
+        if currentConfig.autoSampleRateSwitching,
+           fileSampleRate > 0,
+           let dev = activeOutputDevice ?? CoreAudioDeviceManager.resolveDevice(uid: currentConfig.selectedOutputDeviceUID) {
+            activeOutputDevice = dev
+            newHwRate = CoreAudioDeviceManager.switchSampleRateIfSupported(fileSampleRate, on: dev.deviceID)
+            hardwareSampleRate = newHwRate
+        } else if let dev = activeOutputDevice {
+            hardwareSampleRate = CoreAudioDeviceManager.nominalSampleRate(for: dev.deviceID) ?? dev.nominalSampleRate
+            newHwRate = hardwareSampleRate
+        }
+
+        let needsGraphRebuild = (file.processingFormat != currentGraphFormat) || (abs(newHwRate - previousHwRate) >= 1.0)
+        if needsGraphRebuild {
+            rebuildGraphForHardwareFormatChange(format: file.processingFormat)
+        }
+
+        var playingTrack = track
+        var trackChanged = false
+        if playingTrack.sampleRate == nil && fileSampleRate > 0 {
+            playingTrack.sampleRate = fileSampleRate
+            trackChanged = true
+        }
+        if playingTrack.bitrate == nil, let size = playingTrack.fileSize, self.duration > 0 {
+            playingTrack.bitrate = Int((Double(size * 8) / self.duration) / 1000.0)
+            trackChanged = true
+        }
+        self.currentTrack = trackChanged ? playingTrack : track
+        self.activeReplayGainDb = computeReplayGainDb(for: self.currentTrack)
+        updateVolume()
+
+        VisualizerEngine.shared.setSampleRate(fileSampleRate)
+
+        if !engine.isRunning {
+            try engine.start()
+        }
+
+        seek(to: position, startPlaying: true)
     }
 
     public func pause() {

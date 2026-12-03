@@ -1272,8 +1272,9 @@ public final class LibraryHealthManager: ObservableObject {
         let minBinPost16 = max(1, Int(16_600.0 / hzPerBin))
         let maxBinPost16 = min(halfSize - 1, Int(19_400.0 / hzPerBin))
 
+        let maxValidStart = max(0, totalFrames - AVAudioFramePosition(fftSize))
         for frac in fractions {
-            let pos = startFrame + AVAudioFramePosition(Double(availableFrames) * frac)
+            let pos = min(maxValidStart, max(0, startFrame + AVAudioFramePosition(Double(availableFrames) * frac)))
             audioFile.framePosition = pos
             buffer.frameLength = 0
             do {

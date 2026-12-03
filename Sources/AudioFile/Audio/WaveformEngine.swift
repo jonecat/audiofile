@@ -123,41 +123,59 @@ public actor WaveformEngine {
         let totalFrames = file.length
         guard totalFrames > 0 else { return nil }
 
-        let framesPerBin = max(1, AVAudioFrameCount(totalFrames / Int64(bins)))
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: framesPerBin) else {
+        let framesPerBin = max(Int64(1), totalFrames / Int64(bins))
+        let chunkCapacity = AVAudioFrameCount(min(framesPerBin, 65_536))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunkCapacity) else {
             return nil
         }
 
         var peaks = [Float]()
         peaks.reserveCapacity(bins)
+        var currentFrame: Int64 = 0
 
         for _ in 0..<bins {
-            do {
-                file.framePosition = min(file.framePosition, totalFrames)
-                try file.read(into: buffer, frameCount: framesPerBin)
-                guard let channelData = buffer.floatChannelData else {
-                    peaks.append(0.1)
-                    continue
-                }
-                let frameCount = Int(buffer.frameLength)
-                if frameCount == 0 {
-                    peaks.append(0.1)
-                    continue
+            let targetBinFrames = min(framesPerBin, totalFrames - currentFrame)
+            guard targetBinFrames > 0 else {
+                peaks.append(0.1)
+                continue
+            }
+
+            var remainingInBin = targetBinFrames
+            var maxVal: Float = 0
+            var readAny = false
+
+            while remainingInBin > 0 {
+                let toRead = AVAudioFrameCount(min(Int64(chunkCapacity), remainingInBin))
+                do {
+                    try file.read(into: buffer, frameCount: toRead)
+                } catch {
+                    remainingInBin = 0
+                    break
                 }
 
-                var maxVal: Float = 0
-                let channels = Int(buffer.format.channelCount)
-                for ch in 0..<min(channels, 2) {
-                    let ptr = channelData[ch]
-                    for f in 0..<frameCount {
-                        let val = abs(ptr[f])
-                        if val > maxVal { maxVal = val }
+                let frameCount = Int(buffer.frameLength)
+                if frameCount == 0 {
+                    currentFrame = totalFrames
+                    break
+                }
+
+                currentFrame += Int64(frameCount)
+                remainingInBin -= Int64(frameCount)
+                readAny = true
+
+                if let channelData = buffer.floatChannelData {
+                    let channels = Int(buffer.format.channelCount)
+                    for ch in 0..<min(channels, 2) {
+                        let ptr = channelData[ch]
+                        for f in 0..<frameCount {
+                            let val = abs(ptr[f])
+                            if val > maxVal { maxVal = val }
+                        }
                     }
                 }
-                peaks.append(min(1.0, max(0.06, maxVal)))
-            } catch {
-                peaks.append(0.1)
             }
+
+            peaks.append(readAny ? min(1.0, max(0.06, maxVal)) : 0.1)
         }
 
         // Fill remaining if any

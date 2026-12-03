@@ -141,15 +141,22 @@ public struct MetadataReader: Sendable {
             // Estimate bit depth from format settings
             let settings = fileFormat.settings
             let formatID = fileFormat.streamDescription.pointee.mFormatID
+            let formatFlags = fileFormat.streamDescription.pointee.mFormatFlags
+            let mappedLosslessDepth: Int = switch formatFlags {
+            case 1: 16
+            case 2: 20
+            case 3: 24
+            case 4: 32
+            default: 16
+            }
             if formatID == kAudioFormatAppleLossless {
                 formatName = "ALAC"
                 let bits = Int(fileFormat.streamDescription.pointee.mBitsPerChannel)
-                bitDepth = bits > 0 ? bits : 16
+                bitDepth = bits > 0 ? bits : mappedLosslessDepth
             } else if let depth = settings[AVLinearPCMBitDepthKey] as? Int {
                 bitDepth = depth
             } else if ext == "flac" || ext == "alac" {
-                // Typical lossless bit depth
-                bitDepth = 16
+                bitDepth = mappedLosslessDepth
             }
         }
 

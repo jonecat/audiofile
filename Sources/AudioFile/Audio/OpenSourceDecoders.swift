@@ -35,52 +35,102 @@ public enum OpenSourceDecoders {
         return dir
     }
 
-    private static func cacheFileURL(for sourceURL: URL) -> URL {
+    private static func cacheFileURL(for sourceURL: URL, fileExtension: String = "wav") -> URL {
         let vals = try? sourceURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = vals?.fileSize ?? 0
         let mod = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
         let rawKey = "\(sourceURL.standardizedFileURL.path)|\(size)|\(Int(mod))"
         let hash = SHA256.hash(data: Data(rawKey.utf8))
         let hex = hash.compactMap { String(format: "%02x", $0) }.joined().prefix(32)
-        return decodedCacheDirectory.appendingPathComponent("\(hex).wav")
+        return decodedCacheDirectory.appendingPathComponent("\(hex).\(fileExtension)")
     }
 
     // MARK: - Open AVAudioFile (Native + Open-Source Decoders)
 
-    /// Opens any supported audio file as an `AVAudioFile`, transparently decoding `.ape`, `.dsf`, and `.dff`
-    /// into a lossless PCM `.wav` cache when needed.
-    public static func openAudioFile(for url: URL) throws -> AVAudioFile {
-        if !requiresCustomDecoder(url), let direct = try? AVAudioFile(forReading: url) {
+    /// Verifies that CoreAudio can decode at least one frame from `file` and resets `framePosition` to 0.
+    private static func verifyReadable(_ file: AVAudioFile) -> Bool {
+        guard file.length > 0,
+              let probe = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1) else {
+            return false
+        }
+        do {
+            try file.read(into: probe, frameCount: 1)
+            file.framePosition = 0
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Returns an already-cached decoded PCM URL if present on disk and non-empty.
+    private static func existingCachedPCMURL(for url: URL) -> URL? {
+        let targetExt = requiresCustomDecoder(url) ? "wav" : "caf"
+        let cached = cacheFileURL(for: url, fileExtension: targetExt)
+        if FileManager.default.fileExists(atPath: cached.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: cached.path),
+           let fileSize = attrs[.size] as? UInt64,
+           fileSize > 44 {
+            return cached
+        }
+        return nil
+    }
+
+    /// Opens `url` synchronously if it is natively readable by CoreAudio or already cached on disk; returns `nil` if FFmpeg decoding is required.
+    public static func openAudioFileFastIfReady(for url: URL) -> AVAudioFile? {
+        if let cached = existingCachedPCMURL(for: url),
+           let cachedFile = try? AVAudioFile(forReading: cached),
+           verifyReadable(cachedFile) {
+            return cachedFile
+        }
+        if !requiresCustomDecoder(url),
+           let direct = try? AVAudioFile(forReading: url),
+           verifyReadable(direct) {
             return direct
         }
+        return nil
+    }
 
-        let playableURL = try playablePCMFileURL(for: url)
+    /// Opens any supported audio file as an `AVAudioFile`, transparently decoding custom formats
+    /// (`.ape`, `.dsf`, `.dff`) or CoreAudio-rejected streams (e.g. non-subset FLAC) via FFmpeg.
+    public static func openAudioFile(for url: URL) throws -> AVAudioFile {
+        if let fast = openAudioFileFastIfReady(for: url) {
+            return fast
+        }
+
+        let playableURL = try decodeToPlayablePCM(for: url)
         return try AVAudioFile(forReading: playableURL)
     }
 
     private static let decodeLock = NSLock()
 
     public static func playablePCMFileURL(for url: URL) throws -> URL {
-        if !requiresCustomDecoder(url) {
+        if let cached = existingCachedPCMURL(for: url) {
+            return cached
+        }
+        if !requiresCustomDecoder(url),
+           let direct = try? AVAudioFile(forReading: url),
+           verifyReadable(direct) {
             return url
         }
+        return try decodeToPlayablePCM(for: url)
+    }
 
+    private static func decodeToPlayablePCM(for url: URL) throws -> URL {
         decodeLock.lock()
         defer { decodeLock.unlock() }
 
-        let cachedWAV = cacheFileURL(for: url)
-        if FileManager.default.fileExists(atPath: cachedWAV.path),
-           let attrs = try? FileManager.default.attributesOfItem(atPath: cachedWAV.path),
-           let fileSize = attrs[.size] as? UInt64,
-           fileSize > 44 {
-            return cachedWAV
+        if let cached = existingCachedPCMURL(for: url) {
+            return cached
         }
 
+        let isCustom = requiresCustomDecoder(url)
         let ext = url.pathExtension.lowercased()
-        let tempWAV = cachedWAV.deletingPathExtension().appendingPathExtension("tmp.wav")
-        try? FileManager.default.removeItem(at: tempWAV)
+        let targetExt = isCustom ? "wav" : "caf"
+        let cachedOutput = cacheFileURL(for: url, fileExtension: targetExt)
+        let tempOutput = cachedOutput.deletingPathExtension().appendingPathExtension("tmp.\(targetExt)")
+        try? FileManager.default.removeItem(at: tempOutput)
 
-        // 1. Primary: decode via open-source FFmpeg (gives audiophile 24-bit 88.2 kHz decimation with steep lowpass, eliminating DSD quantization noise floor)
+        // 1. Primary: decode via open-source FFmpeg (24-bit 88.2 kHz decimation for DSD, 24-bit WAV for APE, 24-bit CAF for CoreAudio-unsupported streams)
         if let ffmpegPath = findExecutable(named: "ffmpeg") {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: ffmpegPath)
@@ -92,45 +142,55 @@ public enum OpenSourceDecoders {
                     "-af", "lowpass=f=40000",
                     "-ar", "88200",
                     "-c:a", "pcm_s24le",
-                    tempWAV.path
+                    tempOutput.path
                 ]
-            } else {
+            } else if ext == "ape" {
                 // Lossless 24-bit PCM decode for Monkey's Audio (.ape)
                 proc.arguments = [
                     "-nostdin", "-nostats", "-y", "-v", "error",
                     "-i", url.path,
                     "-vn",
                     "-c:a", "pcm_s24le",
-                    tempWAV.path
+                    tempOutput.path
+                ]
+            } else {
+                // Lossless 24-bit PCM CAF fallback for CoreAudio-unsupported streams (e.g. non-subset 24-bit/96 kHz DVD-Audio FLAC)
+                proc.arguments = [
+                    "-nostdin", "-nostats", "-y", "-v", "error",
+                    "-i", url.path,
+                    "-vn",
+                    "-c:a", "pcm_s24le",
+                    "-f", "caf",
+                    tempOutput.path
                 ]
             }
             if (try? proc.run()) != nil {
                 proc.waitUntilExit()
-                if proc.terminationStatus == 0, FileManager.default.fileExists(atPath: tempWAV.path) {
-                    try? FileManager.default.removeItem(at: cachedWAV)
-                    try? FileManager.default.moveItem(at: tempWAV, to: cachedWAV)
-                    return cachedWAV
+                if proc.terminationStatus == 0, FileManager.default.fileExists(atPath: tempOutput.path) {
+                    try? FileManager.default.removeItem(at: cachedOutput)
+                    try? FileManager.default.moveItem(at: tempOutput, to: cachedOutput)
+                    return cachedOutput
                 }
             }
         }
 
         // 2. Secondary fallback: Pure-Swift native 1-bit DSD-to-PCM decimator if ffmpeg is not available
         if ext == "dsf" {
-            if (try? decodeDSFToWAV(sourceURL: url, destinationWAV: tempWAV)) != nil {
-                try? FileManager.default.removeItem(at: cachedWAV)
-                try? FileManager.default.moveItem(at: tempWAV, to: cachedWAV)
-                return cachedWAV
+            if (try? decodeDSFToWAV(sourceURL: url, destinationWAV: tempOutput)) != nil {
+                try? FileManager.default.removeItem(at: cachedOutput)
+                try? FileManager.default.moveItem(at: tempOutput, to: cachedOutput)
+                return cachedOutput
             }
         } else if ext == "dff" || ext == "dsd" {
-            if (try? decodeDFFToWAV(sourceURL: url, destinationWAV: tempWAV)) != nil {
-                try? FileManager.default.removeItem(at: cachedWAV)
-                try? FileManager.default.moveItem(at: tempWAV, to: cachedWAV)
-                return cachedWAV
+            if (try? decodeDFFToWAV(sourceURL: url, destinationWAV: tempOutput)) != nil {
+                try? FileManager.default.removeItem(at: cachedOutput)
+                try? FileManager.default.moveItem(at: tempOutput, to: cachedOutput)
+                return cachedOutput
             }
         }
 
         throw NSError(domain: "OpenSourceDecoders", code: -10, userInfo: [
-            NSLocalizedDescriptionKey: "Unable to decode \(url.lastPathComponent). Ensure open-source ffmpeg is installed for .ape decoding."
+            NSLocalizedDescriptionKey: "Unable to decode \(url.lastPathComponent). Ensure ffmpeg is installed for non-native or non-subset audio streams."
         ])
     }
 
